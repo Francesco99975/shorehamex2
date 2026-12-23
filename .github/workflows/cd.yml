@@ -86,6 +86,5 @@ jobs:
             pwd
             docker load < shorehamex2.tar
             doppler run -- docker compose up -d
-            rm shorehamex2.tar
             docker system prune -f
           EOF

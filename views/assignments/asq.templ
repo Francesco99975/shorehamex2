@@ -21,6 +21,7 @@ templ Asq(site config.Site, questions []string, multi []string, path string) {
 			data-test-form
 			class="flex flex-col gap-4"
 			hx-post={ path }
+			hx-swap="innerHTML show:window:top"
 			hx-target="body"
 			hx-replace-url="true"
 			hx-indicator="#indicator"

@@ -2,12 +2,12 @@
 // UUIDv7. The derivation is deliberately LOSSY (128 bits -> a short code), so
 // two different UUIDv7s CAN produce the same MRN. Uniqueness must therefore be
 // guaranteed by a UNIQUE(mrn) database constraint plus a retry-on-collision
-// loop (see GenerateProofRecord) -- never by the math here alone.
+// loop (see GenerateProofUUIDv7WithMRN) -- never by the math here alone.
 //
 // An MRN looks like:
 //
 //	PT-01J8QK2Z-X9FK
-//	│  │        │  └─ 1 check character (mod-37 checksum, catches typos)
+//	│  │        │  └─ 1 check character (GF(32) checksum, catches typos)
 //	│  │        └──── random suffix, derived from the UUID's entropy bits
 //	│  └───────────── time part, derived from the UUID's 48-bit timestamp
 //	└──────────────── fixed human prefix
@@ -20,6 +20,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/google/uuid"
@@ -29,10 +30,10 @@ import (
 // (I/L vs 1, O vs 0) and to avoid spelling accidental words.
 const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 
-// The 5 extra symbols make a 37-symbol set used only for the check character.
-// 37 is prime, which gives good detection of single-digit and transposition
-// errors for a mod-37 checksum.
-const checkAlphabet = alphabet + "*+$%U"
+// prefixPattern keeps the whole MRN safe to use unescaped in URL paths and
+// queries, HTML ids and CSS selectors: it must start with a letter, contain only
+// A-Z and 0-9, and end with a dash.
+var prefixPattern = regexp.MustCompile(`^[A-Z][A-Z0-9]*-$`)
 
 const (
 
@@ -53,6 +54,9 @@ const (
 // ErrInvalidRandChars is returned when randChars is outside [1, 12].
 var ErrInvalidRandChars = errors.New("mrn: randChars out of range [1,12]")
 
+// ErrInvalidPrefix is returned when the prefix does not match prefixPattern.
+var ErrInvalidPrefix = errors.New("mrn: invalid prefix")
+
 // DeriveMRN produces a candidate MRN from a UUIDv7.
 //
 // randChars controls the length (and entropy) of the random suffix. Start at
@@ -61,10 +65,14 @@ var ErrInvalidRandChars = errors.New("mrn: randChars out of range [1,12]")
 // randChars) always yields the same MRN.
 //
 // This is only a CANDIDATE. The caller must still enforce uniqueness with a
-// UNIQUE(mrn) constraint; see GenerateProofRecord.
+// UNIQUE(mrn) constraint; see GenerateProofUUIDv7WithMRN.
 func DeriveMRN(id uuid.UUID, randChars int, prefix string) (string, error) {
 	if randChars < minRandChars || randChars > maxRandChars {
 		return "", fmt.Errorf("%w: got %d", ErrInvalidRandChars, randChars)
+	}
+
+	if !prefixPattern.MatchString(prefix) {
+		return "", fmt.Errorf("%w: %q", ErrInvalidPrefix, prefix)
 	}
 
 	timestamp, entropy := extractParts(id)
@@ -119,17 +127,24 @@ func encodeBits(v uint64, nchars int) string {
 	return string(b)
 }
 
-// computeCheck returns a single mod-37 check character over the MRN body
-// (the time + random chars, without prefix, dashes, or the check char itself).
-// It treats each body char as a base-32 digit and folds them into a running
-// value mod 37.
+// computeCheck returns the check character for the MRN body (time + random
+// chars, without prefix or dashes). It is a weighted sum over GF(32), so the
+// result is always a Crockford Base32 symbol.
+//
+// With x^5+x^2+1 the weights repeat only every 31 positions, and a body is at
+// most 20 chars. So every single-character error and every swap of two
+// different characters (check character included) is detected.
 func computeCheck(body string) byte {
 	acc := 0
 	for i := 0; i < len(body); i++ {
-		d := decodeChar(body[i])
-		acc = (acc*32 + d) % 37
+		acc ^= decodeChar(body[i])
+		// Multiply by x in GF(32).
+		acc <<= 1
+		if acc&32 != 0 {
+			acc ^= 0b100101
+		}
 	}
-	return checkAlphabet[acc]
+	return alphabet[acc]
 }
 
 // decodeChar maps a Crockford Base32 character to its 0..31 value, applying the
@@ -148,41 +163,41 @@ func decodeChar(c byte) int {
 	return strings.IndexByte(alphabet, c)
 }
 
-// VerifyMRN checks the structural shape and the check character of an MRN.
-// It returns true only if the MRN is well-formed and the checksum matches,
-// which catches the common single-character typos and transpositions before a
-// lookup ever hits the database.
+// NormalizeMRN validates user input and returns its canonical form: uppercase,
+// with I/L read as 1 and O read as 0. Use the returned value for database
+// lookups and URLs, never the raw input.
+func NormalizeMRN(m string, prefix string) (string, bool) {
+	if !prefixPattern.MatchString(prefix) {
+		return "", false
+	}
+	rest, ok := strings.CutPrefix(strings.ToUpper(strings.TrimSpace(m)), prefix)
+	if !ok {
+		return "", false
+	}
+	timePart, tail, ok := strings.Cut(rest, "-")
+	// tail is 1..12 random chars plus the check char.
+	if !ok || len(timePart) != timeChars || len(tail) < minRandChars+1 || len(tail) > maxRandChars+1 {
+		return "", false
+	}
+
+	canon := []byte(timePart + tail)
+	for i, c := range canon {
+		d := decodeChar(c)
+		if d < 0 {
+			return "", false
+		}
+		canon[i] = alphabet[d]
+	}
+
+	body, check := string(canon[:len(canon)-1]), canon[len(canon)-1]
+	if computeCheck(body) != check {
+		return "", false
+	}
+	return prefix + body[:timeChars] + "-" + body[timeChars:] + string(check), true
+}
+
+// VerifyMRN reports whether m is well-formed and its check character matches.
 func VerifyMRN(m string, prefix string) bool {
-	m = strings.ToUpper(strings.TrimSpace(m))
-	if !strings.HasPrefix(m, prefix) {
-		return false
-	}
-	rest := m[len(prefix):]
-
-	dash := strings.IndexByte(rest, '-')
-	if dash != timeChars { // time part must be exactly timeChars long
-		return false
-	}
-	timePart := rest[:dash]
-	tail := rest[dash+1:]
-	if len(tail) < 2 { // at least 1 random char + 1 check char
-		return false
-	}
-	randPart := tail[:len(tail)-1]
-	got := tail[len(tail)-1]
-
-	if len(randPart) < minRandChars || len(randPart) > maxRandChars {
-		return false
-	}
-	for i := 0; i < len(timePart); i++ {
-		if decodeChar(timePart[i]) < 0 {
-			return false
-		}
-	}
-	for i := 0; i < len(randPart); i++ {
-		if decodeChar(randPart[i]) < 0 {
-			return false
-		}
-	}
-	return computeCheck(timePart+randPart) == got
+	_, ok := NormalizeMRN(m, prefix)
+	return ok
 }

@@ -27,6 +27,7 @@ templ Dass42(site config.Site, questions []string, path string) {
 			data-test-form
 			class="flex flex-col gap-4"
 			hx-post={ path }
+			hx-swap="innerHTML show:window:top"
 			hx-replace-url="true"
 			hx-target="body"
 			hx-indicator="#indicator"

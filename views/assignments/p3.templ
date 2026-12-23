@@ -20,6 +20,7 @@ templ P3(site config.Site, groups [][]string, path string) {
 			data-test-form
 			class="flex flex-col gap-4"
 			hx-post={ path }
+			hx-swap="innerHTML show:window:top"
 			hx-target="body"
 			hx-replace-url="true"
 			hx-indicator="#indicator"

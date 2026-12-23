@@ -25,6 +25,7 @@ templ MMPI(site config.Site, questions []string, page int, path string) {
 			data-test-form
 			class="flex flex-col gap-4"
 			hx-post={ path }
+			hx-swap="innerHTML show:window:top"
 			hx-indicator="#indicator"
 		>
 			@MMPIFormPartial(questions, page, site.CSRF, site.Nonce)
